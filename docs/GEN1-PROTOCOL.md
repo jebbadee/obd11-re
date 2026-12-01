@@ -49,6 +49,56 @@ never verifies it (open question).
 | `09` `03` `04` | StartBootloader / EraseFlash / WriteFlash | **BRICK RISK — never** |
 | `214154205253543E` | StartBootloaderLegacy (`"!AT RST>"`, raw) | **never** |
 
+**Two opcode tables exist — never mix them.** `Device.java` (Gen1, `i/a/a/s/m1/x1`) uses
+the `i/j/a/j1/i/*` table above. `DeviceGen2.java` (`z1`) uses `i/j/a/j1/j/b/*`, where e.g.
+`15` = ReadVoltage and **`16` = WriteVoltage**, `05` = StartFirmware, `06` = StartBootloader.
+
+## 4. Car-side commands (traced 2026-11-30, NOT yet live-tested)
+All are framed + scrambled device commands (section 2).
+
+| Opcode | Class | Format | Reply |
+|---|---|---|---|
+| `20 pp` | `core/gen1/SetProtocolCommand` | pp: `00` NULL, `01` CAN, `02` ISO_TP, `03` TP20 | `20 ss` (ss=0 OK) |
+| `22 kk vvvv…` | `IoCtlCommand` (`i/j/a/j1/i/c`) | kk `00` = RX CAN id (u32 LE) **or** VW logical address (1 byte, TP20/K-line); kk `01` = TX CAN id (u32 LE) | `22 ss data` |
+| `21 LLLL req…` | `RequestCommand` (`i/j/a/j1/i/i`) | LLLL = len(req) u16 LE; req = raw UDS/KWP request | `21 ss LLLL resp…` |
+| `21 LLLL id32 n data` | `RawCanCommand` (`i/j/a/j1/g`) | LLLL = n+5, id32 LE | `21 ss LLLL id32 n data` |
+
+Protocol classes (`i/j/a/p1/*`): `UdsProtocol` (keep-alive `3E00`, ignores `7F xx 78`
+pending), `Kwp2002Protocol` (TP2.0), `Kwp1281Protocol` (K-line), `ObdIIProtocol`
+(`686AF1` header), `CanObdIIProtocol`.
+
+**Engine over UDS — `OBDeleven.connectVagEngineUDS()` (`i/j/a/e1.c()`):**
+```
+20 02            SetProtocol ISO_TP
+22 00 E8070000   RX id 0x7E8
+22 01 E0070000   TX id 0x7E0
+21 0200 1003     UDS DiagnosticSessionControl extended (ConnectUds, 1 s timeout)
+-> UdsProtocol; requests 21 LLLL <uds>, keep-alive 3E00
+```
+**Other modules over TP2.0 — `ControlUnit.connectTp20()`:**
+```
+20 03            SetProtocol TP20
+22 00 <addr>     VW logical address (ControlUnit.I(), e.g. 01 engine); dongle opens the channel
+21 0200 1089     KWP2000 diagnostic session 0x89 -> Kwp2002Protocol
+```
+**KWP over TP2.0 needs a 2-byte BIG-endian length prefix inside the `21` payload**
+(`Kwp2002Protocol.d()`: `"%02X%02X%s"`), e.g. `21 0400 | 0002 1089`. Replies carry the same
+prefix: `21 00 LLLL | 00 nn <kwp>`. Without it the module answers `7F 00 11`.
+
+**LIVE 2026-11-30 (2013 Jetta TDI, engine running) — TP2.0 engine path WORKS:**
+```
+20 03          -> 20 00
+22 00 01       -> 22 00
+21 0400 00021089  -> 21 00 0400 | 00 02 50 89            (session 0x89 accepted)
+21 0400 00021A9B  -> 21 00 3200 | 00 30 5A 9B "03L997030D  " "9983" <10 bytes> "R4 2.0l TDI G000SG  "
+20 00          -> 20 00
+```
+The UDS engine path (`20 02`, 7E0/7E8, `10 03`, `22 F190`) got dongle ACKs (`21 00`) but no
+ECU reply on this car (3 attempts) — this PQ35 engine answers diagnostics over TP2.0.
+
+`ControlUnit.connectUDS()` = `20 02` + RX/TX ids from the module database (`j0()`/`k0()`)
++ `1003`. OBD-II generic: `22 00 33` / `22 01 DF070000` (0x7DF broadcast).
+
 ## Live result (2026-11-30)
 ```
 handshake rx=0f 0f c0 c8 67 2f 04 -> FIRMWARE
